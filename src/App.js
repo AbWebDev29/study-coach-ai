@@ -1,290 +1,218 @@
-import React, { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import './App.css';
+import { analyzePdf, askCourse } from './api';
+import { DAYS, QUICK_PLANS, dayDate, formatDate, loadSaved, parsePlan, planText, save } from './plan';
+import House from './art/House';
+import { Defs, Ground, Sky } from './art/Scenery';
+import Tome from './Tome';
 
-const BACKEND_URL = 'https://study-coach-ai-backend.onrender.com'; // or your deployed URL
+const fresh = () => Array(DAYS).fill(false);
+const firstOpen = (done) => Math.max(done.indexOf(false), 0);
 
-function App() {
-  const [analyzing, setAnalyzing] = useState(false);
-  const [chatMessages, setChatMessages] = useState([]);
-  const [userInput, setUserInput] = useState('');
-  const [result, setResult] = useState(null);
+export default function App() {
+  const [saved] = useState(loadSaved);
+  const [screen, setScreen] = useState(saved ? 'plan' : 'upload'); // upload | reading | failed | scan | plan
+  const [plan, setPlan] = useState(saved?.plan || null);
+  const [done, setDone] = useState(saved?.done || fresh);
+  const [exam, setExam] = useState(saved?.exam || '');
+  const [messages, setMessages] = useState(saved?.messages || []);
+  const [open, setOpen] = useState(() => firstOpen(saved?.done || fresh()));
+  const [file, setFile] = useState(null);
+  const [error, setError] = useState('');
+  const [note, setNote] = useState('');
+  const [seconds, setSeconds] = useState(0);
+  const [asking, setAsking] = useState(false);
+  const [copied, setCopied] = useState('');
+  const input = useRef(null);
+  const planId = useRef(0); // ignores chat replies that arrive after the plan changed
+  const busy = useRef(false);
 
-  const handleSendMessage = async () => {
-  if (!userInput.trim()) return;
+  useEffect(() => {
+    if (plan) save({ plan, done, exam, messages: messages.filter((m) => m.a) });
+  }, [plan, done, exam, messages]);
 
-  const newMessages = [...chatMessages, { role: 'user', content: userInput }];
-  setChatMessages(newMessages);
-  const question = userInput;
-  setUserInput('');
+  useEffect(() => {
+    if (screen !== 'reading') return undefined;
+    const timer = setInterval(() => setSeconds((s) => s + 1), 1000);
+    return () => clearInterval(timer);
+  }, [screen]);
 
-  try {
-    const res = await fetch(`${BACKEND_URL}/api/chat-course`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ question }),
-    });
+  const showPlan = (next) => {
+    planId.current += 1;
+    setPlan(next);
+    setDone(fresh());
+    setOpen(0);
+    setExam('');
+    setMessages([]);
+    setAsking(false);
+    setScreen('plan');
+  };
 
-    const data = await res.json();
-    const answer = data.answer || 'No answer generated.';
-
-    setChatMessages([
-      ...newMessages,
-      { role: 'assistant', content: answer },
-    ]);
-  } catch (err) {
-    setChatMessages([
-      ...newMessages,
-      { role: 'assistant', content: `Error in chat: ${err.message}` },
-    ]);
-  }
-};
-
-
-  // ✅ NEW: Azure‑powered PDF upload
-  const handlePdfUpload = async (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-
-    setAnalyzing(true);
-    setResult(null);
-    setChatMessages([]);
-
-    const formData = new FormData();
-    formData.append('pdf', file);
-
+  const read = async (pdf) => {
+    if (!pdf || busy.current) return;
+    if (pdf.type !== 'application/pdf') {
+      setNote(`${pdf.name} is not a PDF. Save it as a PDF and try again.`);
+      setScreen('upload');
+      return;
+    }
+    busy.current = true;
+    setFile(pdf);
+    setNote('');
+    setSeconds(0);
+    setScreen('reading');
     try {
-      const res = await fetch(`${BACKEND_URL}/api/analyze-pdf`, {
-        method: 'POST',
-        body: formData,
-      });
-
-      const data = await res.json();
-
-      if (!data.success) throw new Error(data.error || 'Analysis failed');
-
-      // Build message from Azure result
-      setResult({
-        pages: data.pages,
-        syllabusPreview: data.syllabusPreview,
-        studyPlan: data.studyPlan,
-        filename: file.name,
-      });
-
-      setChatMessages([
-        {
-          role: 'assistant',
-          content:
-            `✅ **Azure PDF ANALYSIS COMPLETE** (${data.pages} pages)\n\n` +
-            `📄 **File:** ${file.name}\n\n` +
-            `📖 **Syllabus preview:**\n${data.syllabusPreview}\n\n` +
-            `📅 **7‑DAY STUDY PLAN (from Azure OpenAI):**\n${data.studyPlan}`,
-        },
-      ]);
+      const data = await analyzePdf(pdf);
+      if (data.fullTextLength === 0) {
+        setScreen('scan');
+        return;
+      }
+      const days = parsePlan(data.studyPlan);
+      if (!days.length) throw new Error('The study plan came back empty');
+      showPlan({ kind: 'pdf', title: pdf.name, meta: `${data.pages} ${data.pages === 1 ? 'page' : 'pages'}`, preview: data.syllabusPreview, days });
     } catch (err) {
-      setChatMessages([
-        {
-          role: 'assistant',
-          content: `❌ Error analyzing PDF: ${err.message}`,
-        },
-      ]);
+      setError(err.message);
+      setScreen('failed');
     } finally {
-      setAnalyzing(false);
+      busy.current = false;
     }
   };
 
-  const clearChat = () => {
-    setChatMessages([]);
-    setResult(null);
-    setUserInput('');
+  // retryAt replaces a failed message instead of adding a new one
+  const ask = async (question, retryAt) => {
+    const id = planId.current;
+    const at = retryAt ?? messages.length;
+    const put = (message) => setMessages((list) => Object.assign([...list], { [at]: { q: question, ...message } }));
+    put({ a: '' });
+    setAsking(true);
+    try {
+      const reply = await askCourse(question);
+      if (id !== planId.current) return;
+      put(reply.lost
+        ? { a: 'The server no longer has your syllabus. Upload it again to keep asking. Your plan and finished days stay here.', problem: 'lost' }
+        : { a: reply.answer });
+    } catch {
+      if (id === planId.current) put({ a: 'No answer came back. Check your connection, then ask again.', problem: 'offline' });
+    } finally {
+      if (id === planId.current) setAsking(false);
+    }
   };
 
-  const sharePlan = () => {
-    const planText = chatMessages[chatMessages.length-1]?.content || 'VIT StudyCoach AI Plan';
-    const shareUrl = `https://studycoach-ai.vercel.app/?plan=${encodeURIComponent(planText.substring(0,100))}`;
-    navigator.clipboard.writeText(shareUrl);
-    alert('📱 Study plan link copied!\n\n' + shareUrl);
+  const toggle = () => {
+    const next = done.map((v, i) => (i === open ? !v : v));
+    setDone(next);
+    if (next[open] && next.includes(false)) setOpen(next.indexOf(false));
   };
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(planText(plan.days));
+      setCopied('Plan copied');
+    } catch {
+      setCopied("Couldn't copy");
+    }
+    setTimeout(() => setCopied(''), 2200);
+  };
+
+  const isPlan = screen === 'plan' && plan;
+  const bad = screen === 'failed' || screen === 'scan';
+  const current = done.indexOf(false);
+  const count = done.filter(Boolean).length;
+  const choose = () => input.current.click();
+  const toUpload = () => setScreen('upload');
+
+  const title = {
+    upload: 'Your syllabus, a street of seven books',
+    reading: 'Lighting up your week',
+    scan: 'No readable text in this PDF',
+    failed: "The plan wasn't made",
+    plan: plan?.title,
+  }[screen];
+  const sub = {
+    upload: 'Upload it and get one book for each day of study before your exam.',
+    reading: `Reading ${file?.name}. ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}. Keep this tab open.`,
+    scan: 'Your street stays dark until a plan is made.',
+    failed: 'Your street stays dark until a plan is made.',
+    plan: `${plan?.meta}. ${count === DAYS ? 'All 7 days done' : `${count} of 7 days done`}.`,
+  }[screen];
 
   return (
-    <div className="App">
-      <header className="App-header">
-        <div style={{ textAlign: 'center', marginBottom: '30px' }}>
-          <h1 style={{ color: '#00bc77', margin: 0, fontSize: '3em' }}>
-            📚 StudyCoach AI
-          </h1>
-          <p style={{ color: '#ccc', fontSize: '1.2em' }}>
-            VIT BTech CS | Smart PDF → 7-Day Plans
-          </p>
-        </div>
-
-        {/* VIT Quick Start Buttons */}
-        <div style={{ marginBottom: '30px', textAlign: 'center' }}>
-          <h3 style={{ color: '#fff', marginBottom: '15px' }}>🎓 VIT Semester Quick Plans:</h3>
-          
-          <button 
-            onClick={() => {
-              setChatMessages([]);
-              setTimeout(() => {
-                setChatMessages([{role: 'assistant', content: '🧑‍💻 **DSA 7-DAY PLAN** (CS3201):\n\n**Day 1:** Arrays + Strings\n**Day 2:** Linked Lists + Stacks\n**Day 3:** Trees + BFS/DFS\n**Day 4:** Graphs + Dijkstra\n**Day 5:** Sorting + Searching\n**Day 6:** DP + Greedy\n**Day 7:** Mock Test\n\n**Resources:** GFG + LeetCode'}]);
-              }, 100);
-            }}
-            style={{margin: '5px', padding: '12px 20px', background: '#0078d4', color: 'white', border: 'none', borderRadius: '25px', fontSize: '16px', cursor: 'pointer'}}
-          >
-            Data Structures
-          </button>
-          
-          <button 
-            onClick={() => {
-              setChatMessages([]);
-              setTimeout(() => {
-                setChatMessages([{role: 'assistant', content: '💾 **OS 7-DAY PLAN** (CS3202):\n\n**Day 1:** Processes + Threads\n**Day 2:** CPU Scheduling\n**Day 3:** Deadlock\n**Day 4:** Memory Management\n**Day 5:** Virtual Memory\n**Day 6:** File Systems\n**Day 7:** Practice\n\n**Resources:** Galvin + GFG'}]);
-              }, 100);
-            }}
-            style={{margin: '5px', padding: '12px 20px', background: '#00bc77', color: 'white', border: 'none', borderRadius: '25px', fontSize: '16px', cursor: 'pointer'}}
-          >
-            Operating Systems
-          </button>
-          
-          <button 
-            onClick={() => {
-              setChatMessages([]);
-              setTimeout(() => {
-                setChatMessages([{role: 'assistant', content: '🌐 **CN 7-DAY PLAN** (CS3203):\n\n**Day 1:** OSI Model\n**Day 2:** IP Addressing\n**Day 3:** TCP/UDP\n**Day 4:** Routing\n**Day 5:** Application Layer\n**Day 6:** Wireshark\n**Day 7:** NS3\n\n**Resources:** Kurose + GFG'}]);
-              }, 100);
-            }}
-            style={{margin: '5px', padding: '12px 20px', background: '#ffc000', color: 'black', border: 'none', borderRadius: '25px', fontSize: '16px', cursor: 'pointer'}}
-          >
-            Computer Networks
-          </button>
-        </div>
-
-        {/* PDF Upload */}
-        <div style={{ textAlign: 'center', marginBottom: '30px' }}>
-          <input
-            type="file"
-            accept="application/pdf"
-            onChange={handlePdfUpload}
-            disabled={analyzing}
-            style={{ display: 'none' }}
-            id="pdf-upload"
-          />
-          <label htmlFor="pdf-upload" style={{
-            display: 'inline-block',
-            padding: '15px 40px',
-            background: analyzing ? '#666' : '#0078d4',
-            color: 'white',
-            borderRadius: '50px',
-            cursor: analyzing ? 'not-allowed' : 'pointer',
-            fontSize: '18px',
-            fontWeight: 'bold'
-          }}>
-            {analyzing ? '🔄 AI Building 7-Day Plan...' : '📄 Upload ANY Syllabus PDF'}
-          </label>
-        </div>
-
-        {/* Chat Input + Controls */}
-        <div style={{ marginBottom: '20px', textAlign: 'center' }}>
-          <div style={{ display: 'flex', justifyContent: 'center', gap: '10px', maxWidth: '700px', margin: '0 auto', flexWrap: 'wrap' }}>
-            <input 
-              type="text" 
-              placeholder="Ask about your study plan... (Day 3? Deadlock?)" 
-              value={userInput}
-              onKeyPress={(e) => {
-                if (e.key === 'Enter' && userInput.trim()) handleSendMessage();
-              }}
-              onChange={(e) => setUserInput(e.target.value)}
-              style={{ 
-                flex: 1, minWidth: '250px', padding: '15px', borderRadius: '25px', 
-                border: '2px solid #0078d4', outline: 'none', fontSize: '16px',
-                background: '#fff'
-              }}
-            />
-            <button 
-              onClick={handleSendMessage}
-              disabled={!userInput.trim()}
-              style={{
-                padding: '15px 25px', background: '#0078d4', color: 'white',
-                border: 'none', borderRadius: '25px', fontSize: '16px', cursor: 'pointer',
-                opacity: userInput.trim() ? 1 : 0.5, minWidth: '80px'
-              }}
-            >
-              Send
-            </button>
-            <button 
-              onClick={clearChat}
-              style={{
-                padding: '15px 15px', background: '#ff4444', color: 'white',
-                border: 'none', borderRadius: '25px', fontSize: '16px', cursor: 'pointer',
-                minWidth: '80px'
-              }}
-            >
-              🗑️ Clear
-            </button>
-            <button 
-              onClick={sharePlan}
-              style={{
-                padding: '15px 15px', background: '#00bc77', color: 'white',
-                border: 'none', borderRadius: '25px', fontSize: '16px', cursor: 'pointer',
-                minWidth: '80px'
-              }}
-              disabled={!chatMessages.length}
-            >
-              📤 Share
-            </button>
+    <div onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); read(e.dataTransfer.files[0]); }}>
+      <Defs />
+      <div className={bad ? 'sky dark' : 'sky'}>
+        <Sky />
+        <div className="wrap">
+          <header>
+            <div className="logo">StudyCoach</div>
+            <div className="row">
+              {isPlan && <><button type="button" className="btn sky-b" onClick={copy}>{copied || 'Copy plan'}</button><button type="button" className="btn sky-b" onClick={toUpload}>New syllabus</button></>}
+              {screen === 'upload' && plan && <button type="button" className="btn sky-b" onClick={() => setScreen('plan')}>Back to your plan</button>}
+            </div>
+          </header>
+          <div className="hero">
+            <div style={{ flex: '1 1 320px', minWidth: 0 }}>
+              <h1>{title}</h1>
+              <p className="sub" role="status">{sub}</p>
+            </div>
+            {screen === 'upload' && (
+              <div className="panel">
+                <button type="button" className="btn main" style={{ width: '100%', fontSize: 20, minHeight: 56 }} onClick={choose}>Choose a syllabus PDF</button>
+                <p>{note || 'Or drop a PDF anywhere on this page.'}</p>
+              </div>
+            )}
+            {bad && (
+              <div className="panel bad" role="alert">
+                <p>{screen === 'scan' ? 'It looks like a scan or a photo. Upload a version where you can select the text.' : `The PDF could not be turned into a plan. Server message: ${error}`}</p>
+                <div className="row" style={{ marginTop: 14 }}>
+                  {screen === 'failed' && <button type="button" className="btn main" onClick={() => read(file)}>Try again</button>}
+                  <button type="button" className="btn" onClick={toUpload}>Choose another PDF</button>
+                </div>
+              </div>
+            )}
+            {isPlan && (
+              <label className="row" style={{ fontWeight: 600 }}>Exam date <input type="date" value={exam} onChange={(e) => setExam(e.target.value)} /></label>
+            )}
           </div>
         </div>
 
-        {/* Chat Display */}
-        <div style={{ 
-          maxHeight: '400px', overflowY: 'auto', 
-          background: 'rgba(255,255,255,0.05)', padding: '25px', borderRadius: '20px'
-        }}>
-          {result && (
-  <div className="result-card">
-    <p><strong>✅ Azure PDF ANALYSIS COMPLETE</strong> ({result.pages} pages)</p>
-    <p><strong>📄 File:</strong> {result.filename}</p>
-
-    <p><strong>📖 Syllabus preview:</strong></p>
-<p>{result.syllabusPreview}</p>
-
-
-    <p><strong>📅 7-DAY STUDY PLAN (from Azure OpenAI):</strong></p>
-    <p>{result.studyPlan || 'Ask in the chat box above to get a day‑wise plan.'}</p>
-  </div>
-)}
-
-          
-          {chatMessages.map((msg, idx) => (
-            <div key={idx} style={{
-              marginBottom: '20px',
-              textAlign: msg.role === 'user' ? 'right' : 'left'
-            }}>
-              <div style={{
-                display: 'inline-block', padding: '15px 20px',
-                background: msg.role === 'user' ? '#0078d4' : 'rgba(64,68,77,0.8)',
-                borderRadius: '25px', maxWidth: '85%'
-              }}>
-                <div style={{ whiteSpace: 'pre-wrap', lineHeight: '1.6', color: 'white' }}>
-                  {msg.content}
-                </div>
-              </div>
-            </div>
-          ))}
-          
-          {analyzing && (
-            <div style={{ textAlign: 'center', color: '#00bc77' }}>
-              <div style={{ fontSize: '24px', marginBottom: '10px' }}>🔄</div>
-              <p>AI reading PDF → Extracting syllabus → Building COMPLETE 7-day plan...</p>
-            </div>
-          )}
+        <div className="street" role="group" aria-label="Your seven days">
+          {fresh().map((_, i) => {
+            const day = isPlan ? plan.days[i] : null;
+            const isDone = Boolean(isPlan && done[i]);
+            const here = Boolean(isPlan && i === current);
+            const date = isPlan ? dayDate(exam, i) : null;
+            const foot = isDone ? 'Done' : here ? 'Today' : date ? formatDate(date, { day: 'numeric', month: 'short' }) : '';
+            const label = day ? `Day ${i + 1}: ${day.topic}${isDone ? ', done' : ''}${here ? ', today' : ''}` : `Day ${i + 1}, not planned yet`;
+            return (
+              <button key={i} type="button" className="house" aria-label={label} aria-pressed={Boolean(isPlan && i === open)}
+                onClick={() => { if (isPlan) setOpen(i); else if (screen === 'upload') choose(); }}>
+                <House index={i} topic={day?.topic} done={isDone} here={here} lit={isDone || here} foot={foot} reading={screen === 'reading'} />
+              </button>
+            );
+          })}
         </div>
+        <Ground />
+      </div>
 
-        <div style={{ marginTop: '30px', textAlign: 'center', fontSize: '12px', color: '#888' }}>
-          <p>⚡ VIT BTech CS | Imagine Cup 2025 | DAY 6 Azure Backend LIVE! 🚀</p>
-        </div>
-      </header>
+      <main className="wrap">
+        {screen === 'upload' && (
+          <section className="quick">
+            <h2 style={{ flex: '1 1 250px' }}>No syllabus to hand? Borrow a ready-made week.</h2>
+            <div className="row" style={{ flex: '3 1 520px' }}>
+              {QUICK_PLANS.map((q, k) => (
+                <button key={q.name} type="button" className="vol" style={{ background: ['#8f3128', '#1f4f41', '#4b3375'][k] }} onClick={() => { showPlan(q.plan); window.scrollTo(0, 0); }}>
+                  {q.name}<small>{q.plan.meta}</small>
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
+        {isPlan && (
+          <Tome key={planId.current} plan={plan} index={open} done={done[open]} exam={exam} messages={messages} asking={asking}
+            onToggle={toggle} onAsk={ask} onNewSyllabus={toUpload} />
+        )}
+      </main>
+      <input ref={input} type="file" accept="application/pdf" className="visually-hidden" tabIndex={-1} aria-label="Syllabus PDF"
+        onChange={(e) => { read(e.target.files[0]); e.target.value = ''; }} />
     </div>
   );
 }
-
-export default App;
